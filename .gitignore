@@ -1,0 +1,23 @@
+# Environment variables
+.env
+
+# Large data files
+data/enwiki/enwiki-1gb.xml
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+.venv/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+
