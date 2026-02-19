@@ -1,331 +1,249 @@
 #!/usr/bin/env python3
 """
 Candidate Solution for QA Bot
-
-Approach: Grep + LLM (Solution 1)
-──────────────────────────────────
-1. Extract key entity names from the question using a fast LLM.
-2. Run `grep` (via subprocess) on the 1 GB XML file to find matching line numbers.
-3. Stream through the file once, collecting the full <page>…</page> blocks that
-   contain those line numbers.
-4. Strip wikitext markup from the extracted articles.
-5. Ask a strong LLM to answer the question from the cleaned article text.
-6. If the answer is still unknown, perform one multi-hop step: let the LLM identify
-   intermediate entity names, grep for them, and ask again with expanded context.
+RAG: sentence-transformers (local) for embeddings, FAISS for vector search,
+OpenRouter GPT-4o-mini for answering.
+Index is saved to disk on first run so subsequent runs are instant.
 """
 
 import os
-import re
-import json
-import subprocess
-from typing import List
+import pickle
+import threading
+import xml.etree.ElementTree as ET
 
-
-from openai import OpenAI
+import faiss
+import numpy as np
 from dotenv import load_dotenv
+from openai import OpenAI
+from sentence_transformers import SentenceTransformer
 
-# ── API client ────────────────────────────────────────────────────────────────
-
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
 load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
 
-# OpenRouter exposes an OpenAI-compatible API; swap base_url to use it.
-_client = OpenAI(
+_OPENROUTER_KEY = os.getenv("OPENROUTER_API_KEY")
+_llm_client = OpenAI(
+    api_key=_OPENROUTER_KEY,
     base_url="https://openrouter.ai/api/v1",
-    api_key=os.environ.get("OPENROUTER_API_KEY"),
 )
 
-FAST_MODEL  = "openai/gpt-4.1-mini"   # keyword extraction  – cheap & fast
-SMART_MODEL = "openai/gpt-4.1"        # final answer        – highest accuracy
+# Local embedding model — downloads once (~90 MB), then cached by transformers
+_embedder = SentenceTransformer("all-MiniLM-L6-v2")
 
-# ── Step 1: keyword extraction ────────────────────────────────────────────────
+# ---------------------------------------------------------------------------
+# Global state (built once per process)
+# ---------------------------------------------------------------------------
+_faiss_index: faiss.Index | None = None
+_articles: list[tuple[str, str]] = []   # (title, full_text) parallel to index rows
+_built_for_path: str | None = None
+_lock = threading.Lock()
 
-def _extract_keywords(question: str) -> List[str]:
-    """
-    Use a fast LLM to pull every named entity out of the question.
+# ---------------------------------------------------------------------------
+# Index paths — saved next to the XML so we only build once ever
+# ---------------------------------------------------------------------------
+def _index_paths(xml_path: str):
+    base = xml_path + ".rag"
+    return base + ".faiss", base + ".pkl"
 
-    For multi-hop questions we want ALL relevant entity names up front so a
-    single grep pass can retrieve all the necessary articles.  E.g. for
-    "What year did the Great Library Merger that inspired the library decorated
-    with Gravitational Orchids occur?" the model returns:
-        ["Great Library Merger", "Gravitational Orchid", "Levitating Library"]
-    """
-    response = _client.chat.completions.create(
-        model=FAST_MODEL,
+
+# ---------------------------------------------------------------------------
+# Parsing
+# ---------------------------------------------------------------------------
+def _parse_articles(file_path: str) -> list[tuple[str, str]]:
+    """Stream-parse MediaWiki XML → list of (title, text)."""
+    ns = "http://www.mediawiki.org/xml/export-0.11/"
+    articles = []
+    for _, elem in ET.iterparse(file_path, events=("end",)):
+        if elem.tag == f"{{{ns}}}page":
+            t = elem.find(f"{{{ns}}}title")
+            x = elem.find(f".//{{{ns}}}text")
+            if t is not None and x is not None:
+                title = (t.text or "").strip()
+                text  = (x.text or "").strip()
+                if text:
+                    articles.append((title, text))
+            elem.clear()
+    return articles
+
+
+# ---------------------------------------------------------------------------
+# Build (or load) the FAISS index
+# ---------------------------------------------------------------------------
+def _build_index(file_path: str):
+    global _faiss_index, _articles, _built_for_path
+
+    idx_path, pkl_path = _index_paths(file_path)
+
+    # ---- Load from disk if already built ----
+    if os.path.exists(idx_path) and os.path.exists(pkl_path):
+        print("Loading FAISS index from disk …")
+        _faiss_index = faiss.read_index(idx_path)
+        with open(pkl_path, "rb") as f:
+            _articles = pickle.load(f)
+        _built_for_path = file_path
+        print(f"  Loaded {len(_articles)} articles from cache.")
+        return
+
+    # ---- Build from scratch ----
+    print("Building FAISS index (first run — will be saved to disk) …")
+    _articles = _parse_articles(file_path)
+    print(f"  Parsed {len(_articles)} articles")
+
+    # Embed: title + first 300 words of each article
+    snippets = [
+        f"{title}: {' '.join(text.split()[:300])}"
+        for title, text in _articles
+    ]
+
+    print(f"  Embedding {len(snippets)} articles with sentence-transformers …")
+    embeddings = _embedder.encode(
+        snippets,
+        batch_size=256,
+        show_progress_bar=True,
+        convert_to_numpy=True,
+        normalize_embeddings=True,
+    ).astype("float32")
+
+    dim = embeddings.shape[1]
+    index = faiss.IndexFlatIP(dim)   # inner-product = cosine sim (after normalize)
+    index.add(embeddings)
+
+    # Save to disk
+    faiss.write_index(index, idx_path)
+    with open(pkl_path, "wb") as f:
+        pickle.dump(_articles, f)
+    print(f"  Index saved to {idx_path}")
+
+    _faiss_index = index
+    _built_for_path = file_path
+    print("FAISS index ready.")
+
+
+# ---------------------------------------------------------------------------
+# Retrieval
+# ---------------------------------------------------------------------------
+def _retrieve(question: str, k: int = 5) -> list[str]:
+    q_emb = _embedder.encode(
+        [question], normalize_embeddings=True, convert_to_numpy=True
+    ).astype("float32")
+    _, idxs = _faiss_index.search(q_emb, k)
+    results = []
+    for i in idxs[0]:
+        if 0 <= i < len(_articles):
+            title, text = _articles[i]
+            results.append(f"Title: {title}\n\n{text}")
+    return results
+
+
+# ---------------------------------------------------------------------------
+# LLM helpers
+# ---------------------------------------------------------------------------
+
+def _ask_llm(question: str, contexts: list[str]) -> str:
+    """Ask the LLM for a concise answer given retrieved contexts."""
+    context = "\n\n---\n\n".join(contexts)
+    response = _llm_client.chat.completions.create(
+        model="openai/gpt-4o-mini",
         temperature=0,
-        messages=[
-            {
-                "role": "user",
-                "content": (
-                    "Extract ALL named entities (people, places, organizations, "
-                    "objects, events) from this question that would appear verbatim "
-                    "in Wikipedia article text about a fictional world.\n"
-                    "Return ONLY a JSON array of strings (3–6 terms). No explanation.\n\n"
-                    f"Question: {question}"
-                ),
-            }
-        ],
-    )
-    raw = response.choices[0].message.content.strip()
-    # Strip markdown code fences the model sometimes adds
-    raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.DOTALL).strip()
-    return json.loads(raw)
-
-
-# ── Step 2: grep for line numbers ─────────────────────────────────────────────
-
-def _grep_line_numbers(term: str, file_path: str) -> List[int]:
-    """
-    Run `grep -F -i -n -m 100` to get the line numbers where `term` appears.
-    -F  fixed string (no regex – safe for special chars, also faster)
-    -i  case-insensitive
-    -n  print line numbers
-    -m 100  stop after 100 matches (fictional terms appear rarely; this is a
-            safety cap that keeps the command fast)
-    """
-    result = subprocess.run(
-        ["grep", "-F", "-i", "-n", "-m", "100", term, file_path],
-        capture_output=True,
-        text=True,
-    )
-    line_nums: List[int] = []
-    for line in result.stdout.splitlines():
-        colon = line.find(":")
-        if colon > 0:
-            try:
-                line_nums.append(int(line[:colon]))
-            except ValueError:
-                pass
-    return line_nums
-
-
-# ── Step 3: extract full <page> blocks ────────────────────────────────────────
-
-def _extract_pages_at_lines(
-    target_lines: List[int], file_path: str, max_pages: int = 5
-) -> List[str]:
-    """
-    Stream through the XML file and return the full <page>…</page> text for
-    every page that contains at least one of the target line numbers.
-
-    Optimisation: once we have collected `max_pages` pages, or we have read
-    past the furthest target line (plus a small buffer for the closing tag),
-    we stop reading – avoiding a full 1 GB scan when matches cluster early.
-    """
-    if not target_lines:
-        return []
-
-    target_set = set(target_lines)
-    max_target_line = max(target_set)
-
-    pages: List[str] = []
-    current_lines: List[str] = []
-    in_page = False
-    found_in_current = False
-    current_line_num = 0
-
-    with open(file_path, "r", encoding="utf-8", errors="replace") as f:
-        for line in f:
-            current_line_num += 1
-
-            # Stop once we are well past all matched lines and not mid-page
-            if current_line_num > max_target_line + 1000 and not in_page:
-                break
-
-            if "<page" in line and "</page>" not in line:
-                in_page = True
-                current_lines = [line]
-                found_in_current = current_line_num in target_set
-
-            elif "</page>" in line and in_page:
-                current_lines.append(line)
-                if found_in_current:
-                    pages.append("".join(current_lines))
-                    if len(pages) >= max_pages:
-                        break
-                in_page = False
-                current_lines = []
-                found_in_current = False
-
-            elif in_page:
-                current_lines.append(line)
-                if current_line_num in target_set:
-                    found_in_current = True
-
-    return pages
-
-
-# ── Step 4: wikitext cleanup ──────────────────────────────────────────────────
-
-def _clean_wikitext(xml_text: str) -> str:
-    """
-    Extract the article title and body from the raw XML page block, then strip
-    wikitext markup so the LLM receives plain, readable prose.
-    """
-    title_match = re.search(r"<title>(.*?)</title>", xml_text, re.DOTALL)
-    title = title_match.group(1).strip() if title_match else ""
-
-    text_match = re.search(r"<text[^>]*>(.*?)</text>", xml_text, re.DOTALL)
-    if not text_match:
-        return title
-
-    text = text_match.group(1)
-
-    # Unescape HTML entities
-    text = (
-        text.replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&amp;", "&")
-            .replace("&quot;", '"')
-    )
-
-    # Remove <ref> citations and their content
-    text = re.sub(r"<ref[^>]*/?>.*?</ref>", "", text, flags=re.DOTALL)
-    text = re.sub(r"<ref[^>]*/>", "", text)
-
-    # Remove remaining XML/HTML tags
-    text = re.sub(r"<[^>]+>", "", text)
-
-    # Remove {{ }} templates (multiple passes to handle nesting)
-    for _ in range(6):
-        prev = text
-        text = re.sub(r"\{\{[^{}]*\}\}", "", text)
-        if text == prev:
-            break
-
-    # Convert wikilinks: [[Target|Display]] → Display, [[Target]] → Target
-    text = re.sub(r"\[\[(?:[^\]|]*\|)?([^\]]*)\]\]", r"\1", text)
-
-    # Strip external links
-    text = re.sub(r"\[https?://\S+\s+([^\]]*)\]", r"\1", text)
-    text = re.sub(r"\[https?://\S+\]", "", text)
-
-    # Remove bold/italic markers
-    text = re.sub(r"'{2,3}", "", text)
-
-    # Collapse excessive blank lines
-    text = re.sub(r"\n{3,}", "\n\n", text).strip()
-
-    return f"=== {title} ===\n{text}" if title else text
-
-
-# ── Step 5: LLM answer call ───────────────────────────────────────────────────
-
-def _ask_llm(question: str, context: str) -> str:
-    """Send the cleaned articles + question to the strong model for a final answer."""
-    response = _client.chat.completions.create(
-        model=SMART_MODEL,
-        temperature=0,
+        max_tokens=50,
         messages=[
             {
                 "role": "system",
                 "content": (
-                    "You answer questions about a fictional world using only the "
-                    "provided Wikipedia article excerpts. "
-                    "Reply with a short answer (a word, name, number, or brief phrase) "
-                    "and nothing else. "
-                    "If the answer is not present in the articles, reply exactly: "
-                    "I don't know"
+                    "You are a fact extraction assistant. "
+                    "Answer using ONLY the provided Wikipedia excerpts. "
+                    "Reply with ONLY the specific answer: a name, number, year, or short phrase. "
+                    "Never write full sentences. Never explain. "
+                    "If the answer is not present, reply exactly: I don't know"
                 ),
             },
             {
                 "role": "user",
-                "content": f"Articles:\n{context}\n\nQuestion: {question}",
+                "content": (
+                    f"Context:\n{context}\n\n"
+                    f"Question: {question}\n\n"
+                    "Answer (one name/number/phrase only, no sentences):"
+                ),
             },
         ],
     )
     return response.choices[0].message.content.strip()
 
 
-# ── Multi-hop helper ──────────────────────────────────────────────────────────
-
-def _extract_hop_terms(question: str, context: str) -> List[str]:
+def _extract_followup_query(question: str, contexts: list[str]) -> str | None:
     """
-    When the first pass didn't yield an answer, ask the LLM which additional
-    entity names to look up (the "intermediate hop").
-
-    For example: if the question asks about the temperature of the city where
-    an academy is located, and the academy article says the city is "Crysthaven
-    Islands", the hop term is "Crysthaven Islands".
+    For multi-hop questions, ask the LLM what intermediate entity we should
+    look up next (e.g. 'What is the symbol of the Gravity Surfing Championship?').
+    Returns a short search string, or None if not needed.
     """
-    response = _client.chat.completions.create(
-        model=FAST_MODEL,
+    context = "\n\n---\n\n".join(contexts[:3])   # top 3 articles only
+    response = _llm_client.chat.completions.create(
+        model="openai/gpt-4o-mini",
         temperature=0,
+        max_tokens=30,
         messages=[
+            {
+                "role": "system",
+                "content": (
+                    "You help with multi-hop question answering. "
+                    "If the question requires knowing an intermediate fact first, "
+                    "output ONLY a short search query (2-5 words) to find that fact. "
+                    "If the question can be answered directly from context, output: NONE"
+                ),
+            },
             {
                 "role": "user",
                 "content": (
-                    "The question below could not be answered from the available "
-                    "article excerpts. Identify 1–3 entity names (places, people, "
-                    "organizations, or objects) that are MENTIONED in the context "
-                    "and whose own Wikipedia articles would contain the missing "
-                    "information.\n"
-                    "Return ONLY a JSON array of strings.\n\n"
+                    f"Context:\n{context}\n\n"
                     f"Question: {question}\n\n"
-                    f"Context (first 3000 chars):\n{context[:3000]}"
+                    "What intermediate entity should we look up? (2-5 words or NONE):"
                 ),
-            }
+            },
         ],
     )
-    raw = response.choices[0].message.content.strip()
-    raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.DOTALL).strip()
-    try:
-        return json.loads(raw)
-    except Exception:
-        return []
+    result = response.choices[0].message.content.strip()
+    return None if result.upper() == "NONE" or not result else result
 
 
-# ── Public entry point ────────────────────────────────────────────────────────
-
+# ---------------------------------------------------------------------------
+# Public entry point
+# ---------------------------------------------------------------------------
 def answer(question: str, file_path: str) -> str:
     """
-    Given a question and a path to a large Wikipedia XML file,
-    find and return the answer.
+    Answer a question from the Wikipedia XML file using RAG.
+    Uses two-hop retrieval for multi-hop questions.
 
     Args:
-        question: A natural language question to answer.
-        file_path: Path to the Wikipedia XML data file.
+        question:  Natural language question.
+        file_path: Path to the MediaWiki XML data file.
 
     Returns:
-        A short string answer extracted from the data.
+        Answer string, or "I don't know".
     """
+    global _faiss_index, _built_for_path
 
-    # ── 1. Extract every named entity from the question ──────────────────────
-    keywords = _extract_keywords(question)
+    # Double-checked locking: index built once, reused by all threads
+    if _faiss_index is None or _built_for_path != file_path:
+        with _lock:
+            if _faiss_index is None or _built_for_path != file_path:
+                _build_index(file_path)
 
-    # ── 2. Grep for matching line numbers across all keywords ─────────────────
-    all_line_numbers: List[int] = []
-    for kw in keywords:
-        all_line_numbers.extend(_grep_line_numbers(kw, file_path))
+    # --- Hop 1: retrieve relevant articles for the question ---
+    contexts = _retrieve(question, k=6)
 
-    # ── 3. Extract the enclosing <page> blocks ────────────────────────────────
-    pages = _extract_pages_at_lines(
-        sorted(set(all_line_numbers)), file_path, max_pages=5
-    )
+    # --- Hop 2: if the question needs an intermediate lookup, do it ---
+    followup = _extract_followup_query(question, contexts)
+    if followup:
+        extra = _retrieve(followup, k=4)
+        # Merge without duplicates, hop-2 articles first (more targeted)
+        seen = set()
+        merged = []
+        for c in extra + contexts:
+            key = c[:100]
+            if key not in seen:
+                seen.add(key)
+                merged.append(c)
+        contexts = merged[:8]   # cap total context
 
-    # ── 4. Clean wikitext and ask the LLM ────────────────────────────────────
-    context = "\n\n".join(_clean_wikitext(p) for p in pages)
-
-    if not context.strip():
-        return "I don't know"
-    
-    result = _ask_llm(question, context)
-
-    # ── 5. Multi-hop fallback ─────────────────────────────────────────────────
-    # If the first pass returned nothing, identify intermediate entities from
-    # what we already have and do one more grep + LLM round.
-    if result.lower().strip() == "i don't know":
-        hop_terms = _extract_hop_terms(question, context)
-        if hop_terms:
-            hop_line_numbers: List[int] = []
-            for term in hop_terms:
-                hop_line_numbers.extend(_grep_line_numbers(term, file_path))
-
-            hop_pages = _extract_pages_at_lines(
-                sorted(set(hop_line_numbers)), file_path, max_pages=5
-            )
-            # Merge, avoiding duplicates
-            all_pages = pages + [p for p in hop_pages if p not in set(pages)]
-            context = "\n\n".join(_clean_wikitext(p) for p in all_pages)
-            result = _ask_llm(question, context)
-
-    return result
+    return _ask_llm(question, contexts)
