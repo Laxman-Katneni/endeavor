@@ -23,3 +23,5 @@ venv/
 
 README.md
 
+data/enwiki/enwiki-1gb.xml.rag.pkl
+*.pkl
